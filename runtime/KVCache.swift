@@ -26,6 +26,15 @@ struct KVCacheConfiguration: Equatable {
               elementStride > 0 else {
             throw KVCacheError.invalidConfiguration("all cache dimensions must be positive")
         }
+
+        let products = [
+            keyHeads.multipliedReportingOverflow(by: headDimension),
+            valueHeads.multipliedReportingOverflow(by: headDimension),
+        ]
+        guard products.allSatisfy({ !$0.overflow }) else {
+            throw KVCacheError.invalidConfiguration("cache dimensions overflow Int")
+        }
+
         self.layerCount = layerCount
         self.keyHeads = keyHeads
         self.valueHeads = valueHeads
@@ -47,6 +56,8 @@ enum KVCacheError: Error, CustomStringConvertible {
     case invalidLayer(Int)
     case sequenceOverflow(requested: Int, available: Int)
     case invalidTokenCount(Int)
+    case reservationInProgress(expected: Int, requested: Int)
+    case noReservation
 
     var description: String {
         switch self {
@@ -58,6 +69,10 @@ enum KVCacheError: Error, CustomStringConvertible {
             return "KV cache sequence overflow: requested \(requested) tokens, only \(available) available"
         case .invalidTokenCount(let count):
             return "KV cache token count must be positive: \(count)"
+        case .reservationInProgress(let expected, let requested):
+            return "KV cache reservation already active for \(expected) tokens; requested \(requested)"
+        case .noReservation:
+            return "KV cache commit requires an active reservation"
         }
     }
 }
@@ -91,12 +106,14 @@ final class KVCache {
 
     private var keyBuffers: [MTLBuffer]
     private var valueBuffers: [MTLBuffer]
+    private var reservationTokenCount: Int?
 
     init(device: MTLDevice, configuration: KVCacheConfiguration) throws {
         self.device = device
         self.configuration = configuration
         self.keyBuffers = []
         self.valueBuffers = []
+        self.reservationTokenCount = nil
 
         keyBuffers.reserveCapacity(configuration.layerCount)
         valueBuffers.reserveCapacity(configuration.layerCount)
@@ -122,20 +139,33 @@ final class KVCache {
     /// Retains the allocated Metal buffers and resets only logical length.
     func reset() {
         sequenceLength = 0
+        reservationTokenCount = nil
     }
 
-    /// Reserves the next sequence positions for a layer. The logical length
-    /// advances only when `commit` is called after all layer writes are encoded.
+    /// Cancels an uncommitted write reservation without changing sequence length.
+    func cancelReservation() {
+        reservationTokenCount = nil
+    }
+
+    /// Reserves the next sequence positions for a layer. Every layer in the
+    /// current transformer step must use the same token count. The logical
+    /// length advances only when `commit` is called after all layer writes are
+    /// encoded.
     func reserveWrite(layer: Int, tokenCount: Int) throws -> KVCacheRegion {
         try validateLayer(layer)
         guard tokenCount > 0 else {
             throw KVCacheError.invalidTokenCount(tokenCount)
         }
+        if let reserved = reservationTokenCount, reserved != tokenCount {
+            throw KVCacheError.reservationInProgress(expected: reserved, requested: tokenCount)
+        }
+
         let available = configuration.maxSequenceLength - sequenceLength
         guard tokenCount <= available else {
             throw KVCacheError.sequenceOverflow(requested: tokenCount, available: available)
         }
 
+        reservationTokenCount = tokenCount
         return KVCacheRegion(
             keyBuffer: keyBuffers[layer],
             valueBuffer: valueBuffers[layer],
@@ -153,11 +183,21 @@ final class KVCache {
         guard tokenCount > 0 else {
             throw KVCacheError.invalidTokenCount(tokenCount)
         }
+        guard let reserved = reservationTokenCount else {
+            throw KVCacheError.noReservation
+        }
+        guard reserved == tokenCount else {
+            throw KVCacheError.reservationInProgress(expected: reserved, requested: tokenCount)
+        }
+
         let available = configuration.maxSequenceLength - sequenceLength
         guard tokenCount <= available else {
+            reservationTokenCount = nil
             throw KVCacheError.sequenceOverflow(requested: tokenCount, available: available)
         }
+
         sequenceLength += tokenCount
+        reservationTokenCount = nil
     }
 
     /// Returns a logical view of all cached positions for attention reads.
