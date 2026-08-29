@@ -1,8 +1,8 @@
-// Lattice runtime orchestrator (Phase 6 stub)
+// Lattice runtime orchestrator.
 //
-// This proves the Swift target builds and can talk to Metal. It does NOT
-// yet load a real .metallib or dispatch fused kernels -- that depends on
-// Phase 2/3 output (FusedKernelSpec -> compiled .metallib).
+// Kernel loading/dispatch remains generic so a separate kernel implementation
+// can plug in without owning cache policy. KVCache owns persistent device K/V
+// storage and exposes byte offsets for direct Metal writes and reads.
 
 import Foundation
 import Metal
@@ -30,29 +30,62 @@ final class LatticeRuntime {
         self.commandQueue = queue
     }
 
+    func makeKVCache(configuration: KVCacheConfiguration) throws -> KVCache {
+        try KVCache(device: device, configuration: configuration)
+    }
+
     func loadKernel(name: String, metallibPath: String, functionName: String) throws {
         let url = URL(fileURLWithPath: metallibPath)
         let library = try device.makeLibrary(URL: url)
         guard let function = library.makeFunction(name: functionName) else {
             throw NSError(domain: "Lattice", code: 1,
-                           userInfo: [NSLocalizedDescriptionKey: "function \(functionName) not found"])
+                          userInfo: [NSLocalizedDescriptionKey:
+                                     "function \(functionName) not found"])
         }
         let pipeline = try device.makeComputePipelineState(function: function)
         loadedKernels[name] = FusedKernelHandle(name: name, pipelineState: pipeline)
     }
 
-    func dispatchStub(kernelName: String, threadgroups: MTLSize, threadsPerGroup: MTLSize) {
-        guard let handle = loadedKernels[kernelName],
-              let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeComputeCommandEncoder() else {
-            print("Missing kernel or encoder: \(kernelName)")
-            return
+    /// Encodes one compute dispatch. Callers can bind KVCacheRegion buffers and
+    /// byte offsets before invoking this method, allowing kernels to write K/V
+    /// directly into persistent cache storage.
+    func dispatch(
+        kernelName: String,
+        threadgroups: MTLSize,
+        threadsPerGroup: MTLSize,
+        configure: ((MTLComputeCommandEncoder) throws -> Void)? = nil
+    ) throws {
+        guard let handle = loadedKernels[kernelName] else {
+            throw NSError(domain: "Lattice", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                     "kernel \(kernelName) is not loaded"])
         }
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+            throw NSError(domain: "Lattice", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                     "failed to create command buffer"])
+        }
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw NSError(domain: "Lattice", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                     "failed to create compute encoder"])
+        }
+
         encoder.setComputePipelineState(handle.pipelineState)
+        do {
+            try configure?(encoder)
+        } catch {
+            encoder.endEncoding()
+            throw error
+        }
         encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
         encoder.endEncoding()
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
+
+        if let error = commandBuffer.error {
+            throw error
+        }
     }
 }
 
