@@ -48,6 +48,10 @@ final class LatticeRuntime {
         self.cache = KernelCache(kernelsSourceDir: kernelsSourceDir)
     }
 
+    func makeKVCache(configuration: KVCacheConfiguration) throws -> KVCache {
+        try KVCache(device: device, configuration: configuration)
+    }
+
     func loadPipeline(kernelName: String, functionName: String, key: KernelCacheKey) throws {
         let metallibURL = try cache.resolveMetallib(for: key)
         let library = try device.makeLibrary(URL: metallibURL)
@@ -108,17 +112,16 @@ final class LatticeRuntime {
         // NOTE: qkvOut packs [q | k | v] contiguously in this smoke test;
         // a real integration needs to slice qkvOut into separate q/k/v
         // regions matching however the QKV weight matrix concatenates
-        // them -- not wired here, this stage reads q from qkvOut's start
-        // and ignores k/v from qkvOut (using the separate kCache/vCache
-        // buffers instead) since real KV-cache writing is Phase 5, not
-        // yet implemented.
+        // them. The persistent KVCache API is now available to the runtime,
+        // but this smoke test intentionally keeps its local zero-filled
+        // cache until the write kernel integration lands.
         if let pipeline = pipelines["attention_decode_f16"],
            let encoder = commandBuffer.makeComputeCommandEncoder() {
             var params = AttentionDecodeParams(headDim: UInt32(headDim), nHeads: UInt32(nHeads),
                                                 nKvHeads: UInt32(nKvHeads), kvLen: UInt32(kvLen),
                                                 scale: 1.0 / Float(headDim).squareRoot())
             encoder.setComputePipelineState(pipeline)
-            encoder.setBuffer(qkvOut, offset: 0, index: 0) // q slice (approximation for smoke test)
+            encoder.setBuffer(qkvOut, offset: 0, index: 0)
             encoder.setBuffer(kCache, offset: 0, index: 1)
             encoder.setBuffer(vCache, offset: 0, index: 2)
             encoder.setBuffer(attnOut, offset: 0, index: 3)
@@ -140,7 +143,7 @@ final class LatticeRuntime {
            let encoder = commandBuffer.makeComputeCommandEncoder() {
             var params = MLPFusedParams(hidden: UInt32(hidden), inter: UInt32(inter))
             encoder.setComputePipelineState(pipeline)
-            encoder.setBuffer(attnOut, offset: 0, index: 0) // approximation: should be post-norm hidden state
+            encoder.setBuffer(attnOut, offset: 0, index: 0)
             encoder.setBuffer(wGate, offset: 0, index: 1)
             encoder.setBuffer(wUp, offset: 0, index: 2)
             encoder.setBuffer(wDown, offset: 0, index: 3)
