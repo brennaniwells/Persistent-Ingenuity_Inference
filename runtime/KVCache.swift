@@ -45,10 +45,6 @@ struct KVCacheConfiguration: Equatable {
             throw KVCacheError.invalidConfiguration("cache layer size overflows Int")
         }
 
-        guard layerCount <= Int.max / max(1, keyLayerBytes.partialValue + valueLayerBytes.partialValue) else {
-            throw KVCacheError.invalidConfiguration("total cache size overflows Int")
-        }
-
         self.layerCount = layerCount
         self.keyHeads = keyHeads
         self.valueHeads = valueHeads
