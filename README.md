@@ -4,75 +4,81 @@ Stack: Swift (host/orchestration) + C++ (graph/IR/compiler) + MSL (kernels)
 
 ## Layout
 - `core/`    — C++ IR definitions, real JSON loader, Phase 2 fusion pass, CLI driver
-- `kernels/` — hand-written and generated .metal source files (Phase 3, not started)
-- `runtime/` — Swift orchestrator, Metal device/pipeline management (Phase 6 stub)
+- `kernels/` — hand-written Metal kernels (Phase 3) + compile script
+- `runtime/` — Swift orchestrator, kernel cache (Phase 4), decode-step dispatch (Phase 6)
 - `models/`  — safetensors loader, weight layout helpers
 - `scripts/` — tracer (Phase 1) and correctness validation harness (Phase 7 groundwork)
 
-## What actually works right now (v2 scaffold)
+## Status by phase
 
-**`scripts/tracer.py` — 3-tier fallback, not a single hardcoded path.**
-Tier 1 does a real forward pass and walks `model.named_modules()` generically
-(classifies every leaf module by class name via regex, not by hardcoded
-attribute paths), so it isn't tied to one model family's internal naming.
-Tier 2 builds a structurally-correct graph straight from the model's
-`config.json` with no GPU or model load needed. Tier 3 is the original
-hardcoded llama-style block, now clearly labeled `UNVERIFIED` and only used
-if both other tiers fail. Run it with:
+**Phase 0/1 (scaffold + tracer):** working. 3-tier fallback tracer
+(`scripts/tracer.py`) — real dynamic trace via generic `named_modules()`
+walk, falling back to a `config.json`-derived static graph, falling back
+to a labeled-unverified hardcoded block.
 
-    python scripts/tracer.py --model <hf_id_or_local_dir> --out graph.json
+**Phase 2 (fusion):** the safety-analysis half is real (`core/fusion.cpp`)
+— fan-out tracking + the four fusion rules, every decision logged with a
+reason. It decides what's *legal* to fuse, not what's *fast*.
 
-Check `trace_tier` and `trace_method` in the output to see which one fired,
-and `fallback_log` for why higher tiers failed if it did fall back.
+**Phase 3 (MSL kernels): first real attempt, UNVERIFIED on hardware.**
+Three kernels for the single-token decode path:
+- `kernels/rmsnorm_qkv_f16.metal` — fused RMSNorm + QKV projection
+- `kernels/attention_decode_f16.metal` — online-softmax decode attention,
+  parallelized only across `head_dim` (one thread per output element, zero
+  write races) rather than across KV length, specifically to avoid a
+  multi-thread softmax-merge bug that showed up in an earlier draft. This
+  trades some speed for a design that can be checked by hand against the
+  standard online-softmax recurrence.
+- `kernels/mlp_fused_f16.metal` — fused gate/up/SiLU/mul/down MLP block
 
-**`core/json.hpp` + `core/ir_loader.cpp` — a real parser, not a stub.**
-The Phase 0 scaffold's loader always returned an empty `Graph` regardless
-of input — fake-working code. This version actually parses `graph.json`
-(dependency-free recursive-descent parser) and throws with a byte offset
-on malformed input instead of silently succeeding.
+Compile them with `kernels/compile.sh` (calls `xcrun metal` /
+`xcrun metallib` directly) to at least confirm they build. **Building is
+not correctness.** None of these have been checked against real MLX
+output yet — that requires wiring real model weights into
+`runtime/main.swift`'s buffers (currently zero-filled) and running
+`scripts/validate.py`'s logit-diff harness against actual outputs.
 
-**`core/fusion.hpp` + `core/fusion.cpp` — the safety-analysis half of Phase 2.**
-This implements the part of fusion decision-making that's pure graph
-analysis and fully checkable by static analysis: fan-out tracking (does a
-tensor have exactly one consumer?), and the four rules from the original
-plan (RMSNorm+MatMul fuse only if single-consumer; Attention never merges;
-MLP block fuses only if every intermediate is single-consumer; residual
-Adds are always fusion boundaries). It does **not** decide whether a fusion
-is fast — that needs MSL kernels and a profiler, which don't exist yet.
-Every decision comes with a `FusionDiagnostic` explaining why a node was or
-wasn't folded, so debugging a bad fusion means reading a reason string, not
-reverse-engineering silently wrong output.
+**Phase 4 (kernel cache):** `runtime/KernelCache.swift` — hashes
+`model_id + kernel_name + shape_signature + quant_type`, compiles via
+`xcrun` on first use, writes to `~/Library/Caches/Lattice/`, loads
+directly on every call after. Known gap: the hash doesn't fingerprint the
+`.metal` source file's contents, so editing a kernel without bumping its
+shape signature or model_id will silently keep serving the old cached
+`.metallib`. Fix before relying on this across kernel-source iterations —
+either hash the source file's contents into the key, or call `clearAll()`
+after every kernel edit during development.
 
-**`core/main.cpp` — CLI that actually runs loader -> fusion end to end.**
+**Phase 5 (KV cache):** not implemented. `attention_decode_f16.metal`
+expects a pre-populated `k_cache`/`v_cache` buffer but nothing in this repo
+writes new tokens into it yet — no ring-buffer indexing, no persistent
+`MTLResourceStorageModeShared` allocation across decode steps.
 
-    cd core && cmake -B build && cmake --build build
-    ./build/lattice_core ../graph.json
+**Phase 6 (runtime loop): decode-step smoke test only.**
+`runtime/main.swift` loads all three Phase 3 kernels through the cache and
+dispatches one full decode step (RMSNorm+QKV -> attention -> MLP) in a
+single command buffer, with zero-filled weight buffers. This proves the
+dispatch pipeline runs without a Metal validation error — it does **not**
+prove the numbers are right, since there are no real weights and no real
+prefill/decode loop yet. The QKV-to-attention buffer wiring is also
+explicitly an approximation (see the NOTE in `main.swift`) since Phase 5's
+KV cache write path doesn't exist.
 
-Prints which kernel groups got fused and why, plus every skipped node.
+**Phase 7 (validation):** `scripts/validate.py` runs the reference MLX
+model twice and diffs logits at 1e-3 tolerance — a harness self-check, not
+yet a check of Lattice's own kernels, since there's no real weight-loaded
+run to diff against.
 
-**`scripts/validate.py` — correctness harness groundwork.**
-Runs the reference MLX model twice and diffs the logits against a 1e-3
-tolerance — the same check Phase 7 will eventually run against fused-kernel
-output. If the harness can't show two identical MLX runs agreeing with
-each other, don't trust it against Lattice output either.
+## Immediate next steps, in the order that matters
+1. Run `kernels/compile.sh` and fix any compile errors first — cheap to
+   catch, tells you nothing about correctness.
+2. Wire real weights (via `models/loader.py`'s safetensors header reading)
+   into `runtime/main.swift` instead of zero-filled buffers.
+3. Run the RMSNorm+QKV kernel alone against a known MLX intermediate
+   activation and diff with `scripts/validate.py`'s comparison function.
+   Do not move on to attention/MLP until this one matches within 1e-3.
+4. Only after step 3 passes: same process for `mlp_fused_f16`, then
+   `attention_decode_f16` (hardest to validate — needs a real KV cache).
 
-## Validation checkpoint (Phase 1)
-Run the tracer against a real model and confirm the reconstructed graph
-matches: Embed -> RMSNorm -> QKV MatMul -> RoPE -> Attention -> MatMul (out
-proj) -> residual Add -> RMSNorm -> MLP (gate/up/SiLU/mul/down) -> residual
-Add. Then feed that `graph.json` into `lattice_core` and confirm the fusion
-report matches expectations (RMSNorm+QKV fused, MLP block fused as one
-group, Attention and both residual Adds standing alone).
-
-## What's still not started (the hard part)
-- **Phase 3 (MSL codegen):** no `.metal` kernels exist. `kernels/README.md`
-  has the naming convention and compile commands for when you hand-write
-  the first three (RMSNorm+QKV, attention core, fused MLP).
-- **Phase 4/5 (kernel cache, KV cache):** not scaffolded — depends on Phase 3
-  producing real `.metallib` output first.
-- **Phase 6 (runtime loop):** `runtime/main.swift` only proves the Metal
-  device/queue/pipeline plumbing compiles; it doesn't dispatch a real
-  fused-kernel graph yet.
-
-None of these compress with more scaffolding — they need real kernels
-running on real hardware and a profiler open in Xcode.
+None of this compresses further with more prompting. Step 3 in particular
+is iterative numerical debugging against real hardware output, which is
+the part explicitly flagged as non-compressible from the start.
