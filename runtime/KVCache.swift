@@ -39,8 +39,14 @@ struct KVCacheConfiguration: Equatable {
             throw KVCacheError.invalidConfiguration("cache token size overflows Int")
         }
 
-        let keyLayerBytes = maxSequenceLength.multipliedReportingOverflow(by: keyTokenBytes.partialValue)
-        let valueLayerBytes = maxSequenceLength.multipliedReportingOverflow(by: valueTokenBytes.partialValue)
+        let keyHeadBytes = maxSequenceLength.multipliedReportingOverflow(by: headDimension * elementStride)
+        let valueHeadBytes = maxSequenceLength.multipliedReportingOverflow(by: headDimension * elementStride)
+        guard !keyHeadBytes.overflow, !valueHeadBytes.overflow else {
+            throw KVCacheError.invalidConfiguration("cache head stride overflows Int")
+        }
+
+        let keyLayerBytes = keyHeads.multipliedReportingOverflow(by: keyHeadBytes.partialValue)
+        let valueLayerBytes = valueHeads.multipliedReportingOverflow(by: valueHeadBytes.partialValue)
         guard !keyLayerBytes.overflow, !valueLayerBytes.overflow else {
             throw KVCacheError.invalidConfiguration("cache layer size overflows Int")
         }
@@ -53,12 +59,17 @@ struct KVCacheConfiguration: Equatable {
         self.elementStride = elementStride
     }
 
+    /// Number of elements belonging to one token across all heads.
     var keyElementsPerToken: Int { keyHeads * headDimension }
     var valueElementsPerToken: Int { valueHeads * headDimension }
     var keyBytesPerToken: Int { keyElementsPerToken * elementStride }
     var valueBytesPerToken: Int { valueElementsPerToken * elementStride }
-    var keyBytesPerLayer: Int { maxSequenceLength * keyBytesPerToken }
-    var valueBytesPerLayer: Int { maxSequenceLength * valueBytesPerToken }
+
+    /// Metal attention expects head-major storage: [head, sequence, head_dim].
+    var keyBytesPerHead: Int { maxSequenceLength * headDimension * elementStride }
+    var valueBytesPerHead: Int { maxSequenceLength * headDimension * elementStride }
+    var keyBytesPerLayer: Int { keyHeads * keyBytesPerHead }
+    var valueBytesPerLayer: Int { valueHeads * valueBytesPerHead }
 }
 
 enum KVCacheError: Error, CustomStringConvertible {
@@ -96,7 +107,15 @@ enum KVCacheError: Error, CustomStringConvertible {
     }
 }
 
-/// Kernel-facing view of a contiguous range in one layer's K/V storage.
+/// Kernel-facing view of cached positions.
+///
+/// Storage is head-major to match `attention_decode_f16`:
+///   K = [key_head, sequence, head_dimension]
+///   V = [value_head, sequence, head_dimension]
+///
+/// `keyOffset`/`valueOffset` point to the first requested sequence position
+/// within head 0. `keyHeadStrideBytes`/`valueHeadStrideBytes` advance to the
+/// corresponding position in the next head.
 struct KVCacheRegion {
     let keyBuffer: MTLBuffer
     let valueBuffer: MTLBuffer
@@ -105,21 +124,30 @@ struct KVCacheRegion {
     let tokenCount: Int
     let keyStrideBytes: Int
     let valueStrideBytes: Int
+    let keyHeadStrideBytes: Int
+    let valueHeadStrideBytes: Int
 
-    var keyLengthBytes: Int { tokenCount * keyStrideBytes }
-    var valueLengthBytes: Int { tokenCount * valueStrideBytes }
+    var perHeadKeyLengthBytes: Int { tokenCount * keyStrideBytes }
+    var perHeadValueLengthBytes: Int { tokenCount * valueStrideBytes }
+
+    func keyWriteOffset(head: Int) -> Int {
+        keyOffset + head * keyHeadStrideBytes
+    }
+
+    func valueWriteOffset(head: Int) -> Int {
+        valueOffset + head * valueHeadStrideBytes
+    }
 }
 
 /// Device-resident K/V storage for autoregressive transformer inference.
 ///
 /// Layout per layer:
-///   K = [maxSequenceLength, keyHeads, headDimension]
-///   V = [maxSequenceLength, valueHeads, headDimension]
+///   K = [keyHeads, maxSequenceLength, headDimension]
+///   V = [valueHeads, maxSequenceLength, headDimension]
 ///
-/// The cache is allocated once and reused. Kernels write directly into the
-/// reserved region, so decode does not require a host-side copy or allocation.
-/// This object is intentionally single-threaded: reservation/commit is one
-/// generation-step transaction owned by the inference loop.
+/// The cache is allocated once and reused. The logical sequence length is
+/// transactional: a generation step reserves its slots, encodes all layer
+/// writes, then commits the new length.
 final class KVCache {
     let configuration: KVCacheConfiguration
     let device: MTLDevice
@@ -157,21 +185,19 @@ final class KVCache {
         }
     }
 
-    /// Retains allocated Metal buffers and resets only logical length.
     func reset() {
         sequenceLength = 0
         reservationTokenCount = nil
         reservedLayers.removeAll(keepingCapacity: true)
     }
 
-    /// Cancels an uncommitted write reservation without changing sequence length.
     func cancelReservation() {
         reservationTokenCount = nil
         reservedLayers.removeAll(keepingCapacity: true)
     }
 
-    /// Reserves the next sequence positions for one layer. Every layer in the
-    /// current transformer step must reserve the same token count exactly once.
+    /// Reserves the next sequence positions. Every transformer layer in the
+    /// step must reserve the same token count exactly once.
     func reserveWrite(layer: Int, tokenCount: Int) throws -> KVCacheRegion {
         try validateLayer(layer)
         guard tokenCount > 0 else {
@@ -193,21 +219,20 @@ final class KVCache {
         reservationTokenCount = tokenCount
         reservedLayers.insert(layer)
 
-        let keyOffset = sequenceLength * configuration.keyBytesPerToken
-        let valueOffset = sequenceLength * configuration.valueBytesPerToken
+        let sequenceOffset = sequenceLength * configuration.headDimension * configuration.elementStride
         return KVCacheRegion(
             keyBuffer: keyBuffers[layer],
             valueBuffer: valueBuffers[layer],
-            keyOffset: keyOffset,
-            valueOffset: valueOffset,
+            keyOffset: sequenceOffset,
+            valueOffset: sequenceOffset,
             tokenCount: tokenCount,
-            keyStrideBytes: configuration.keyBytesPerToken,
-            valueStrideBytes: configuration.valueBytesPerToken
+            keyStrideBytes: configuration.headDimension * configuration.elementStride,
+            valueStrideBytes: configuration.headDimension * configuration.elementStride,
+            keyHeadStrideBytes: configuration.keyBytesPerHead,
+            valueHeadStrideBytes: configuration.valueBytesPerHead
         )
     }
 
-    /// Commits a prefill/decode step after every transformer layer has encoded
-    /// its corresponding cache write.
     func commit(tokenCount: Int) throws {
         guard tokenCount > 0 else {
             throw KVCacheError.invalidTokenCount(tokenCount)
@@ -230,7 +255,6 @@ final class KVCache {
         reservedLayers.removeAll(keepingCapacity: true)
     }
 
-    /// Returns a logical view of all cached positions for attention reads.
     func readRegion(layer: Int) throws -> KVCacheRegion {
         try validateLayer(layer)
         guard reservationTokenCount == nil else {
@@ -243,8 +267,10 @@ final class KVCache {
             keyOffset: 0,
             valueOffset: 0,
             tokenCount: sequenceLength,
-            keyStrideBytes: configuration.keyBytesPerToken,
-            valueStrideBytes: configuration.valueBytesPerToken
+            keyStrideBytes: configuration.headDimension * configuration.elementStride,
+            valueStrideBytes: configuration.headDimension * configuration.elementStride,
+            keyHeadStrideBytes: configuration.keyBytesPerHead,
+            valueHeadStrideBytes: configuration.valueBytesPerHead
         )
     }
 
