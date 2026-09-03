@@ -21,6 +21,8 @@ enum WeightRole: CaseIterable, Hashable {
 enum ModelWeightsError: Error, CustomStringConvertible {
     case missing(role: WeightRole, candidates: [String])
     case invalidShape(role: WeightRole, name: String, expected: String, actual: [Int])
+    case invalidLayer(Int)
+    case unsupportedRoleForLayer(WeightRole)
 
     var description: String {
         switch self {
@@ -28,6 +30,10 @@ enum ModelWeightsError: Error, CustomStringConvertible {
             return "Missing weight for \(role): tried \(candidates.joined(separator: ", "))"
         case .invalidShape(let role, let name, let expected, let actual):
             return "Invalid shape for \(role) (\(name)): expected \(expected), got \(actual)"
+        case .invalidLayer(let layer):
+            return "Invalid model layer index: \(layer)"
+        case .unsupportedRoleForLayer(let role):
+            return "Weight role \(role) is not layer-scoped"
         }
     }
 }
@@ -54,18 +60,27 @@ struct ModelWeights {
                                              names: ["model.norm.weight", "norm.weight", "transformer.ln_f.weight"])
         self.resolved = map
 
-        validateStaticShapes()
+        try validateStaticShapes()
     }
 
     func buffer(for role: WeightRole) throws -> MTLBuffer {
-        if let name = resolved[role], let buffer = store.buffer(named: name) {
+        if role == .lmHead && config.tieWordEmbeddings {
+            return try buffer(for: .embedding)
+        }
+        if let name = resolved[role], !name.isEmpty, let buffer = store.buffer(named: name) {
+            if let tensor = store.tensor(named: name) {
+                try validate(role: role, tensor: tensor)
+            }
             return buffer
         }
         throw ModelWeightsError.missing(role: role, candidates: candidates(for: role))
     }
 
     func layerBuffer(for role: WeightRole, layer: Int) throws -> MTLBuffer {
-        precondition(layer >= 0 && layer < config.numLayers, "layer index out of range")
+        guard layer >= 0 && layer < config.numLayers else {
+            throw ModelWeightsError.invalidLayer(layer)
+        }
+
         let prefix = "model.layers.\(layer)."
         let candidates: [String]
         switch role {
@@ -88,20 +103,75 @@ struct ModelWeights {
         case .downProjection:
             candidates = [prefix + "mlp.down_proj.weight", "layers.\(layer).mlp.down_proj.weight"]
         default:
-            return try buffer(for: role)
+            throw ModelWeightsError.unsupportedRoleForLayer(role)
         }
 
         guard let name = candidates.first(where: { store.tensor(named: $0) != nil }),
-              let buffer = store.buffer(named: name) else {
+              let buffer = store.buffer(named: name),
+              let tensor = store.tensor(named: name) else {
             throw ModelWeightsError.missing(role: role, candidates: candidates)
         }
+        try validate(role: role, tensor: tensor)
         return buffer
     }
 
-    private func validateStaticShapes() {
-        // Detailed layer shape validation is performed only when the layer is
-        // requested because aliases differ across architectures and because
-        // some models transpose projection matrices during export.
+    private func validateStaticShapes() throws {
+        if let embeddingName = resolved[.embedding], let tensor = store.tensor(named: embeddingName) {
+            try validate(role: .embedding, tensor: tensor)
+        }
+        if let lmHeadName = resolved[.lmHead], !lmHeadName.isEmpty,
+           let tensor = store.tensor(named: lmHeadName) {
+            try validate(role: .lmHead, tensor: tensor)
+        }
+        if let finalNormName = resolved[.finalNorm], let tensor = store.tensor(named: finalNormName) {
+            try validate(role: .finalNorm, tensor: tensor)
+        }
+    }
+
+    private func validate(role: WeightRole, tensor: WeightTensor) throws {
+        let expected: String
+        switch role {
+        case .embedding:
+            expected = "[vocabSize, hiddenSize]"
+            guard tensor.shape == [config.vocabSize, config.hiddenSize] else {
+                throw ModelWeightsError.invalidShape(role: role, name: tensor.name, expected: expected, actual: tensor.shape)
+            }
+        case .lmHead:
+            expected = "[vocabSize, hiddenSize]"
+            guard tensor.shape == [config.vocabSize, config.hiddenSize] else {
+                throw ModelWeightsError.invalidShape(role: role, name: tensor.name, expected: expected, actual: tensor.shape)
+            }
+        case .finalNorm, .inputNorm, .postAttentionNorm:
+            expected = "[hiddenSize]"
+            guard tensor.shape == [config.hiddenSize] else {
+                throw ModelWeightsError.invalidShape(role: role, name: tensor.name, expected: expected, actual: tensor.shape)
+            }
+        case .qProjection:
+            expected = "[numAttentionHeads * headDimension, hiddenSize]"
+            guard tensor.shape == [config.numAttentionHeads * config.headDimension, config.hiddenSize] else {
+                throw ModelWeightsError.invalidShape(role: role, name: tensor.name, expected: expected, actual: tensor.shape)
+            }
+        case .kProjection, .vProjection:
+            expected = "[numKeyValueHeads * headDimension, hiddenSize]"
+            guard tensor.shape == [config.numKeyValueHeads * config.headDimension, config.hiddenSize] else {
+                throw ModelWeightsError.invalidShape(role: role, name: tensor.name, expected: expected, actual: tensor.shape)
+            }
+        case .outputProjection:
+            expected = "[hiddenSize, numAttentionHeads * headDimension]"
+            guard tensor.shape == [config.hiddenSize, config.numAttentionHeads * config.headDimension] else {
+                throw ModelWeightsError.invalidShape(role: role, name: tensor.name, expected: expected, actual: tensor.shape)
+            }
+        case .gateProjection, .upProjection:
+            expected = "[intermediateSize, hiddenSize]"
+            guard tensor.shape == [config.intermediateSize, config.hiddenSize] else {
+                throw ModelWeightsError.invalidShape(role: role, name: tensor.name, expected: expected, actual: tensor.shape)
+            }
+        case .downProjection:
+            expected = "[hiddenSize, intermediateSize]"
+            guard tensor.shape == [config.hiddenSize, config.intermediateSize] else {
+                throw ModelWeightsError.invalidShape(role: role, name: tensor.name, expected: expected, actual: tensor.shape)
+            }
+        }
     }
 
     private static func resolve(_ store: WeightStore, role: WeightRole,
