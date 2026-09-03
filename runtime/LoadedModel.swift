@@ -7,12 +7,15 @@ final class LoadedModel {
     let config: ModelConfig
     let weights: WeightStore
     let modelWeights: ModelWeights
+    let tokenizer: HFTokenizer?
 
-    private init(directory: URL, config: ModelConfig, weights: WeightStore, modelWeights: ModelWeights) {
+    private init(directory: URL, config: ModelConfig, weights: WeightStore,
+                 modelWeights: ModelWeights, tokenizer: HFTokenizer?) {
         self.directory = directory
         self.config = config
         self.weights = weights
         self.modelWeights = modelWeights
+        self.tokenizer = tokenizer
     }
 
     static func load(from directory: URL, device: MTLDevice) throws -> LoadedModel {
@@ -24,7 +27,16 @@ final class LoadedModel {
         try store.loadSafeTensors(at: weightURL)
         let bindings = try ModelWeights(store: store, config: config)
 
-        return LoadedModel(directory: directory, config: config, weights: store, modelWeights: bindings)
+        let tokenizerURL = directory.appendingPathComponent("tokenizer.json")
+        let tokenizer: HFTokenizer?
+        if FileManager.default.fileExists(atPath: tokenizerURL.path) {
+            tokenizer = try HFTokenizer.load(from: tokenizerURL)
+        } else {
+            tokenizer = nil
+        }
+
+        return LoadedModel(directory: directory, config: config, weights: store,
+                            modelWeights: bindings, tokenizer: tokenizer)
     }
 
     private static func findWeightsFile(in directory: URL) throws -> URL {
