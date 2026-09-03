@@ -3,77 +3,52 @@
 Stack: Swift (host/orchestration) + C++ (graph/IR/compiler) + MSL (kernels)
 
 ## Layout
-- `core/`    — C++ IR definitions, real JSON loader, Phase 2 fusion pass, CLI driver
-- `kernels/` — hand-written Metal kernels (Phase 3) + compile script
-- `runtime/` — Swift orchestrator, kernel cache (Phase 4), persistent KV cache (Phase 5), decode-step dispatch (Phase 6)
-- `models/`  — safetensors loader, weight layout helpers
-- `scripts/` — tracer (Phase 1) and correctness validation harness (Phase 7 groundwork)
+- `core/` — C++ IR definitions, JSON loader, Phase 2 fusion pass, CLI driver
+- `kernels/` — Metal kernels + compile script
+- `runtime/` — Swift runtime, kernel cache, KV cache, model/weight loading, tokenizer, sampler
+- `models/` — SafeTensors inspection tooling
+- `scripts/` — tracing and validation tools
 
-## Status by phase
+## Implemented infrastructure
 
-**Phase 0/1 (scaffold + tracer):** working. 3-tier fallback tracer
-(`scripts/tracer.py`) — real dynamic trace via generic `named_modules()`
-walk, falling back to a `config.json`-derived static graph, falling back
-to a labeled-unverified hardcoded block.
+- graph tracing and fusion analysis
+- Phase 3 decode kernels and source-aware kernel cache
+- persistent KV cache with reservation/commit validation
+- SafeTensors F16/F32 loading into Metal buffers
+- typed Llama-style weight-role resolution
+- normalized decoder-only transformer `config.json` loading
+- Hugging Face `tokenizer.json` BPE/WordPiece support
+- deterministic CPU temperature/top-k/top-p sampling
+- unified `LoadedModel` boundary for config + weights + tokenizer
+- macOS CI for Swift/Python validation
 
-**Phase 2 (fusion):** the safety-analysis half is real (`core/fusion.cpp`)
-— fan-out tracking + the four fusion rules, every decision logged with a
-reason. It decides what's *legal* to fuse, not what's *fast*.
+## End-to-end status
 
-**Phase 3 (MSL kernels): first real attempt, UNVERIFIED on hardware.**
-Three kernels for the single-token decode path:
-- `kernels/rmsnorm_qkv_f16.metal` — fused RMSNorm + QKV projection
-- `kernels/attention_decode_f16.metal` — online-softmax decode attention,
-  parallelized only across `head_dim` (one thread per output element, zero
-  write races) rather than across KV length, specifically to avoid a
-  multi-thread softmax-merge bug that showed up in an earlier draft. This
-  trades some speed for a design that can be checked by hand against the
-  standard online-softmax recurrence.
-- `kernels/mlp_fused_f16.metal` — fused gate/up/SiLU/mul/down MLP block
+The repository is **not yet a finished inference engine**. The remaining work requires hardware- and model-specific correctness validation rather than additional scaffolding:
 
-Compile them with `kernels/compile.sh` (calls `xcrun metal` /
-`xcrun metallib` directly) to at least confirm they build. **Building is
-not correctness.** None of these have been checked against real MLX
-output yet — that requires wiring real model weights into
-`runtime/main.swift`'s buffers and running `scripts/validate.py`'s
-logit-diff harness against actual outputs.
+1. Validate every Metal kernel numerically against reference tensors on Apple Silicon.
+2. Implement and validate RoPE plus exact Q/K/V layout transforms for the selected architecture.
+3. Replace the smoke test's temporary buffers with real model-weight bindings and persistent KV-cache regions.
+4. Implement the actual prefill scheduler and autoregressive decode loop.
+5. Add the LM head/logit path and connect it to the sampler.
+6. Validate one concrete tokenizer/model format end-to-end; SentencePiece protobuf remains unsupported.
+7. Add reference-logit/token tests and measure tokens/sec, latency, and memory usage against a known runtime.
 
-**Phase 4 (kernel cache):** `runtime/KernelCache.swift` — hashes
-`model_id + kernel_name + shape_signature + quant_type`, compiles via
-`xcrun` on first use, writes to `~/Library/Caches/Lattice/`, loads
-directly on every call after. Known gap: the hash does not fingerprint the
-`.metal` source contents, so changing kernel source without changing the
-key can reuse stale `.metallib`; fix that before relying on the cache across
-kernel iterations.
+Do not mark the project end-to-end complete until those checks pass.
 
-**Phase 5 (KV cache):** `runtime/KVCache.swift` provides persistent,
-device-resident per-layer K/V storage with configurable key/value heads,
-fixed maximum context, direct-write offsets, and a transactional
-reserve/commit lifecycle for prefill and decode. `readRegion(layer:)`
-exposes the logical cached prefix to attention kernels without moving K/V
-through the CPU. The cache is batch-1 by design and is currently unverified
-with real model outputs. See `runtime/KVCacheNotes.md` for the integration
-contract.
+## Runtime validation
 
-**Phase 6 (runtime loop): decode-step smoke test only.**
-`runtime/main.swift` loads all three Phase 3 kernels through the cache and
-dispatches one full decode step (RMSNorm+QKV -> attention -> MLP) in a
-single command buffer, with zero-filled weight buffers. This proves the
-dispatch pipeline runs without a Metal validation error — it does **not**
-prove the numbers are right. The smoke test keeps temporary zero-filled K/V
-buffers until the dedicated K/V write path is wired into the decode graph;
-the persistent cache API is available to that integration.
+### SafeTensors
+```bash
+python3 scripts/validate_safetensors.py /path/to/model.safetensors
+python3 scripts/test_safetensors.py
+```
 
-**Phase 7 (validation):** `scripts/validate.py` runs the reference MLX
-model twice and diffs logits at 1e-3 tolerance — a harness self-check, not
-yet a check of Lattice's own kernels, since there is no real weight-loaded
-run to diff against.
+### Native macOS runtime
+```bash
+swift build
+swift run LatticeRuntime
+swift run LatticeRuntime --model-dir /path/to/model
+```
 
-## Immediate next steps
-1. Run `kernels/compile.sh` and fix any compile errors first.
-2. Wire real weights into the runtime instead of zero-filled buffers.
-3. Validate RMSNorm+QKV against an MLX intermediate before validating MLP
-   and attention.
-4. Wire K/V projection outputs into `KVCache.reserveWrite(...)`, replace the
-   smoke test's temporary K/V buffers with persistent cache regions, and
-   validate attention decode against a reference implementation.
+The no-argument invocation remains a zero-weight Metal dispatch smoke test. The model-directory invocation loads and validates model metadata, weights, tokenizer metadata when available, and KV-cache geometry.
