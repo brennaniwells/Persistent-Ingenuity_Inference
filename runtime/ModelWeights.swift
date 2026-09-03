@@ -77,6 +77,18 @@ struct ModelWeights {
     }
 
     func layerBuffer(for role: WeightRole, layer: Int) throws -> MTLBuffer {
+        _ = try layerTensorName(for: role, layer: layer)
+        let name = try layerTensorName(for: role, layer: layer)
+        guard let buffer = store.buffer(named: name) else {
+            throw ModelWeightsError.missing(role: role, candidates: [name])
+        }
+        return buffer
+    }
+
+    /// Returns the exact SafeTensors name selected for a layer-scoped role.
+    /// Keeping this resolution in one place prevents packers from duplicating
+    /// alias logic and accidentally selecting a different tensor.
+    func layerTensorName(for role: WeightRole, layer: Int) throws -> String {
         guard layer >= 0 && layer < config.numLayers else {
             throw ModelWeightsError.invalidLayer(layer)
         }
@@ -107,12 +119,11 @@ struct ModelWeights {
         }
 
         guard let name = candidates.first(where: { store.tensor(named: $0) != nil }),
-              let buffer = store.buffer(named: name),
               let tensor = store.tensor(named: name) else {
             throw ModelWeightsError.missing(role: role, candidates: candidates)
         }
         try validate(role: role, tensor: tensor)
-        return buffer
+        return tensor.name
     }
 
     private func validateStaticShapes() throws {
