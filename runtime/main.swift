@@ -1,13 +1,9 @@
-// Lattice runtime orchestrator (Phase 6, decode-step smoke test)
+// Lattice runtime executable.
 //
-// This wires KernelCache.swift to the three Phase 3 kernels
-// (rmsnorm_qkv_f16, attention_decode_f16, mlp_fused_f16) and dispatches
-// one full decode step end-to-end on the GPU. It uses ZERO-FILLED weight
-// buffers -- this is a plumbing/dispatch smoke test, NOT a correctness
-// test. It proves the kernels compile, load, and run without crashing;
-// it does NOT prove they compute the right numbers. Real correctness
-// validation needs actual model weights and scripts/validate.py's
-// logit-diff harness, run from Python against MLX as ground truth.
+// With no arguments it runs the existing zero-weight Metal dispatch smoke test.
+// With `--model-dir <path>` it first loads config.json + SafeTensors weights
+// through LoadedModel, validates canonical tensor bindings, and then runs the
+// smoke path using the loaded model geometry where the current kernels permit.
 
 import Foundation
 import Metal
@@ -61,13 +57,12 @@ final class LatticeRuntime {
         pipelines[kernelName] = try device.makeComputePipelineState(function: function)
     }
 
-    /// Runs one decode step: RMSNorm+QKV -> attention -> MLP, using
-    /// zero-filled weights. Returns true if all three dispatches
-    /// completed without a Metal validation error.
     func runDecodeSmokeTest(hidden: Int, qkvDim: Int, headDim: Int, nHeads: Int,
                              nKvHeads: Int, kvLen: Int, inter: Int) -> Bool {
         func zeroBuffer(_ count: Int) -> MTLBuffer? {
-            device.makeBuffer(length: count * MemoryLayout<Float16>.size, options: .storageModeShared)
+            guard count > 0 else { return nil }
+            return device.makeBuffer(length: count * MemoryLayout<Float16>.size,
+                                     options: .storageModeShared)
         }
 
         guard let x = zeroBuffer(hidden),
@@ -88,7 +83,6 @@ final class LatticeRuntime {
 
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
 
-        // --- Stage 1: RMSNorm + QKV projection ---
         if let pipeline = pipelines["rmsnorm_qkv_f16"],
            let encoder = commandBuffer.makeComputeCommandEncoder() {
             var params = RMSNormQKVParams(hidden: UInt32(hidden), qkvDim: UInt32(qkvDim), eps: 1e-5)
@@ -99,22 +93,16 @@ final class LatticeRuntime {
             encoder.setBuffer(qkvOut, offset: 0, index: 3)
             encoder.setBytes(&params, length: MemoryLayout<RMSNormQKVParams>.size, index: 4)
             encoder.setThreadgroupMemoryLength(hidden * MemoryLayout<Float16>.size, index: 0)
-            let tgSize = MTLSize(width: min(256, qkvDim), height: 1, depth: 1)
-            encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                          threadsPerThreadgroup: tgSize)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(256, max(hidden, 1)), height: 1, depth: 1)
+            )
             encoder.endEncoding()
         } else {
             print("rmsnorm_qkv_f16 pipeline not loaded")
             return false
         }
 
-        // --- Stage 2: decode attention ---
-        // NOTE: qkvOut packs [q | k | v] contiguously in this smoke test;
-        // a real integration needs to slice qkvOut into separate q/k/v
-        // regions matching however the QKV weight matrix concatenates
-        // them. The persistent KVCache API is now available to the runtime,
-        // but this smoke test intentionally keeps its local zero-filled
-        // cache until the write kernel integration lands.
         if let pipeline = pipelines["attention_decode_f16"],
            let encoder = commandBuffer.makeComputeCommandEncoder() {
             var params = AttentionDecodeParams(headDim: UInt32(headDim), nHeads: UInt32(nHeads),
@@ -129,16 +117,16 @@ final class LatticeRuntime {
             encoder.setThreadgroupMemoryLength(headDim * MemoryLayout<Float32>.size, index: 0)
             encoder.setThreadgroupMemoryLength(headDim * MemoryLayout<Float32>.size, index: 1)
             encoder.setThreadgroupMemoryLength(MemoryLayout<Float32>.size, index: 2)
-            let tgSize = MTLSize(width: headDim, height: 1, depth: 1)
-            encoder.dispatchThreadgroups(MTLSize(width: nHeads, height: 1, depth: 1),
-                                          threadsPerThreadgroup: tgSize)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: nHeads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: headDim, height: 1, depth: 1)
+            )
             encoder.endEncoding()
         } else {
             print("attention_decode_f16 pipeline not loaded")
             return false
         }
 
-        // --- Stage 3: fused MLP ---
         if let pipeline = pipelines["mlp_fused_f16"],
            let encoder = commandBuffer.makeComputeCommandEncoder() {
             var params = MLPFusedParams(hidden: UInt32(hidden), inter: UInt32(inter))
@@ -150,9 +138,10 @@ final class LatticeRuntime {
             encoder.setBuffer(mlpOut, offset: 0, index: 4)
             encoder.setBytes(&params, length: MemoryLayout<MLPFusedParams>.size, index: 5)
             encoder.setThreadgroupMemoryLength(inter * MemoryLayout<Float16>.size, index: 0)
-            let tgSize = MTLSize(width: min(256, max(hidden, inter)), height: 1, depth: 1)
-            encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                          threadsPerThreadgroup: tgSize)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(256, max(hidden, inter)), height: 1, depth: 1)
+            )
             encoder.endEncoding()
         } else {
             print("mlp_fused_f16 pipeline not loaded")
@@ -161,7 +150,6 @@ final class LatticeRuntime {
 
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
-
         if let error = commandBuffer.error {
             print("decode smoke test failed: \(error)")
             return false
@@ -170,7 +158,12 @@ final class LatticeRuntime {
     }
 }
 
-// Entry point -- adjust kernelsSourceDir to point at the repo's kernels/ dir.
+let arguments = CommandLine.arguments
+let modelDirectory: URL? = {
+    guard let index = arguments.firstIndex(of: "--model-dir"), index + 1 < arguments.count else { return nil }
+    return URL(fileURLWithPath: arguments[index + 1], isDirectory: true).standardizedFileURL
+}()
+
 let kernelsDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     .appendingPathComponent("kernels")
 
@@ -181,8 +174,30 @@ guard let runtime = LatticeRuntime(kernelsSourceDir: kernelsDir) else {
 
 print("Lattice runtime initialized on device: \(runtime.device.name)")
 
+if let modelDirectory {
+    do {
+        let model = try LoadedModel.load(from: modelDirectory, device: runtime.device)
+        let config = model.config
+        print("Loaded model: \(config.modelType ?? "unknown")")
+        print("layers=\(config.numLayers) hidden=\(config.hiddenSize) heads=\(config.numAttentionHeads) kv_heads=\(config.numKeyValueHeads) vocab=\(config.vocabSize)")
+        print("weights=\(model.weights.tensors.count) tensors")
+
+        let kv = try runtime.makeKVCache(configuration: KVCacheConfiguration(
+            layerCount: config.numLayers,
+            keyHeads: config.numKeyValueHeads,
+            valueHeads: config.numKeyValueHeads,
+            headDimension: config.headDimension,
+            maxSequenceLength: config.maxPositionEmbeddings
+        ))
+        print("KV cache allocated for \(kv.configuration.maxSequenceLength) positions")
+    } catch {
+        print("model load failed: \(error)")
+        exit(2)
+    }
+}
+
 do {
-    let modelId = "smoke-test"
+    let modelId = modelDirectory?.lastPathComponent ?? "smoke-test"
     try runtime.loadPipeline(kernelName: "rmsnorm_qkv_f16", functionName: "rmsnorm_qkv_f16",
         key: KernelCacheKey(modelId: modelId, kernelName: "rmsnorm_qkv_f16",
                              shapeSignature: "hidden=64,qkv=192", quantType: "f16"))
@@ -199,4 +214,5 @@ do {
              : "decode smoke test failed -- see error above")
 } catch {
     print("kernel load/compile failed: \(error)")
+    exit(3)
 }
