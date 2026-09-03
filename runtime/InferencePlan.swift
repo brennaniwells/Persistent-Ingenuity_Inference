@@ -33,5 +33,11 @@ struct InferencePlan: Sendable, Equatable {
 
 enum InferencePlanError: Error, CustomStringConvertible {
     case invalid(String)
-    var description: String { "Inference plan is invalid: \(\(String(describing: self).split(separator: ":", maxSplits: 1).dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)))" }
+
+    var description: String {
+        switch self {
+        case .invalid(let reason):
+            return "Inference plan is invalid: \(reason)"
+        }
+    }
 }
