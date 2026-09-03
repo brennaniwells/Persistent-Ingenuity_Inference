@@ -19,3 +19,6 @@ jobs:
 
       - name: Python syntax
         run: python3 -m py_compile models/loader.py scripts/validate_safetensors.py scripts/test_safetensors.py
+
+      - name: SafeTensors regression
+        run: python3 scripts/test_safetensors.py
