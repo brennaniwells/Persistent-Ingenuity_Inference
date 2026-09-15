@@ -1,0 +1,1 @@
+Static validation for this milestone is provided by `scripts/test_decode_executor.py`. Hardware Metal execution remains unverified until CI or an Apple Silicon environment runs the Swift target.
