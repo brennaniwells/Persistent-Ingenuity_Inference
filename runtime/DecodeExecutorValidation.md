@@ -1,0 +1,1 @@
+Validation scope: source-level contract checks are added; Metal hardware execution is not claimed here.
