@@ -1,0 +1,1 @@
+The executor boundary is batch-1 and one token per step. It is ready for integration with the remaining verified Metal kernels.
