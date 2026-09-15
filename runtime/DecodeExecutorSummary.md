@@ -1,0 +1,1 @@
+Host decode coordination is implemented without submitting an incomplete GPU graph. The transaction validates the model, allocates reusable activations, aligns DecodeState with KVCache, reserves every layer, and commits or cancels atomically.
