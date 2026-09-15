@@ -18,7 +18,7 @@ jobs:
         run: swift build -v
 
       - name: Python syntax
-        run: python3 -m py_compile models/loader.py scripts/validate_safetensors.py scripts/test_safetensors.py scripts/test_reference_decode.py scripts/validate_metal_contracts.py
+        run: python3 -m py_compile models/loader.py scripts/validate_safetensors.py scripts/test_safetensors.py scripts/test_reference_decode.py scripts/validate_metal_contracts.py scripts/benchmark_smoke.py
 
       - name: SafeTensors regression
         run: python3 scripts/test_safetensors.py
@@ -28,3 +28,6 @@ jobs:
 
       - name: Metal contract validation
         run: python3 scripts/validate_metal_contracts.py
+
+      - name: Benchmark parser regression
+        run: printf '%s\n' 'smoke benchmark: iterations=20 avg_ms=1.250000 min_ms=1.100000 max_ms=1.500000' | python3 scripts/benchmark_smoke.py
