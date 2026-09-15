@@ -1,0 +1,1 @@
+The next code stage is command encoding against the verified Metal kernel contracts. Keep this boundary batch-1 and transactional until numerical GPU tests cover the full graph.
