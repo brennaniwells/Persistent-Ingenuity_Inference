@@ -27,36 +27,16 @@ struct KVCacheConfiguration: Equatable {
             throw KVCacheError.invalidConfiguration("all cache dimensions must be positive")
         }
 
-        let keyElements = keyHeads.multipliedReportingOverflow(by: headDimension)
-        let valueElements = valueHeads.multipliedReportingOverflow(by: headDimension)
-        guard !keyElements.overflow, !valueElements.overflow else {
-            throw KVCacheError.invalidConfiguration("cache dimensions overflow Int")
-        }
-
-        let keyTokenBytes = keyElements.partialValue.multipliedReportingOverflow(by: elementStride)
-        let valueTokenBytes = valueElements.partialValue.multipliedReportingOverflow(by: elementStride)
-        guard !keyTokenBytes.overflow, !valueTokenBytes.overflow else {
-            throw KVCacheError.invalidConfiguration("cache token size overflows Int")
-        }
-
-        let keyHeadBytes = maxSequenceLength.multipliedReportingOverflow(by: headDimension * elementStride)
-        let valueHeadBytes = maxSequenceLength.multipliedReportingOverflow(by: headDimension * elementStride)
-        guard !keyHeadBytes.overflow, !valueHeadBytes.overflow else {
-            throw KVCacheError.invalidConfiguration("cache head stride overflows Int")
-        }
-
-        let keyLayerBytes = keyHeads.multipliedReportingOverflow(by: keyHeadBytes.partialValue)
-        let valueLayerBytes = valueHeads.multipliedReportingOverflow(by: valueHeadBytes.partialValue)
-        guard !keyLayerBytes.overflow, !valueLayerBytes.overflow else {
-            throw KVCacheError.invalidConfiguration("cache layer size overflows Int")
-        }
-
         self.layerCount = layerCount
         self.keyHeads = keyHeads
         self.valueHeads = valueHeads
         self.headDimension = headDimension
         self.maxSequenceLength = maxSequenceLength
         self.elementStride = elementStride
+
+        // Validate every derived allocation size before the configuration can
+        // be used by a device allocator.
+        _ = try KVCacheAllocationPlan(configuration: self)
     }
 
     /// Number of elements belonging to one token across all heads.
@@ -150,6 +130,7 @@ struct KVCacheRegion {
 /// writes, then commits the new length.
 final class KVCache {
     let configuration: KVCacheConfiguration
+    let allocationPlan: KVCacheAllocationPlan
     let device: MTLDevice
     private(set) var sequenceLength: Int = 0
 
@@ -161,6 +142,7 @@ final class KVCache {
     init(device: MTLDevice, configuration: KVCacheConfiguration) throws {
         self.device = device
         self.configuration = configuration
+        self.allocationPlan = try configuration.validatedAllocationPlan()
         self.keyBuffers = []
         self.valueBuffers = []
 
@@ -169,13 +151,13 @@ final class KVCache {
 
         for _ in 0..<configuration.layerCount {
             guard let keyBuffer = device.makeBuffer(
-                length: configuration.keyBytesPerLayer,
+                length: allocationPlan.keyBytesPerLayer,
                 options: [.storageModePrivate]
             ) else {
                 throw KVCacheError.invalidConfiguration("failed to allocate key buffer")
             }
             guard let valueBuffer = device.makeBuffer(
-                length: configuration.valueBytesPerLayer,
+                length: allocationPlan.valueBytesPerLayer,
                 options: [.storageModePrivate]
             ) else {
                 throw KVCacheError.invalidConfiguration("failed to allocate value buffer")
@@ -219,17 +201,17 @@ final class KVCache {
         reservationTokenCount = tokenCount
         reservedLayers.insert(layer)
 
-        let sequenceOffset = sequenceLength * configuration.headDimension * configuration.elementStride
+        let sequenceOffset = sequenceLength * allocationPlan.keyBytesPerToken / configuration.keyHeads
         return KVCacheRegion(
             keyBuffer: keyBuffers[layer],
             valueBuffer: valueBuffers[layer],
             keyOffset: sequenceOffset,
             valueOffset: sequenceOffset,
             tokenCount: tokenCount,
-            keyStrideBytes: configuration.headDimension * configuration.elementStride,
-            valueStrideBytes: configuration.headDimension * configuration.elementStride,
-            keyHeadStrideBytes: configuration.keyBytesPerHead,
-            valueHeadStrideBytes: configuration.valueBytesPerHead
+            keyStrideBytes: allocationPlan.keyBytesPerToken / configuration.keyHeads,
+            valueStrideBytes: allocationPlan.valueBytesPerToken / configuration.valueHeads,
+            keyHeadStrideBytes: allocationPlan.keyBytesPerHead,
+            valueHeadStrideBytes: allocationPlan.valueBytesPerHead
         )
     }
 
@@ -267,10 +249,10 @@ final class KVCache {
             keyOffset: 0,
             valueOffset: 0,
             tokenCount: sequenceLength,
-            keyStrideBytes: configuration.headDimension * configuration.elementStride,
-            valueStrideBytes: configuration.headDimension * configuration.elementStride,
-            keyHeadStrideBytes: configuration.keyBytesPerHead,
-            valueHeadStrideBytes: configuration.valueBytesPerHead
+            keyStrideBytes: allocationPlan.keyBytesPerToken / configuration.keyHeads,
+            valueStrideBytes: allocationPlan.valueBytesPerToken / configuration.valueHeads,
+            keyHeadStrideBytes: allocationPlan.keyBytesPerHead,
+            valueHeadStrideBytes: allocationPlan.valueBytesPerHead
         )
     }
 
