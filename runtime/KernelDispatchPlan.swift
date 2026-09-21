@@ -20,11 +20,11 @@ struct KernelDispatchShape: Equatable {
     }
 
     func checkedTotalThreads() throws -> Int {
-        guard let total = threadsPerThreadgroup.multipliedReportingOverflow(by: threadgroupsPerGrid).partialValue as Int?,
-              !threadsPerThreadgroup.multipliedReportingOverflow(by: threadgroupsPerGrid).overflow else {
+        let result = threadsPerThreadgroup.multipliedReportingOverflow(by: threadgroupsPerGrid)
+        guard !result.overflow else {
             throw KernelDispatchPlanError.overflow("total thread count")
         }
-        return total
+        return result.partialValue
     }
 }
 
