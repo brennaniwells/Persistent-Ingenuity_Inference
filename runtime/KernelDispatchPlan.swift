@@ -19,8 +19,12 @@ struct KernelDispatchShape: Equatable {
         self.threadgroupsPerGrid = threadgroupsPerGrid
     }
 
-    var totalThreads: Int {
-        threadsPerThreadgroup * threadgroupsPerGrid
+    func checkedTotalThreads() throws -> Int {
+        guard let total = threadsPerThreadgroup.multipliedReportingOverflow(by: threadgroupsPerGrid).partialValue as Int?,
+              !threadsPerThreadgroup.multipliedReportingOverflow(by: threadgroupsPerGrid).overflow else {
+            throw KernelDispatchPlanError.overflow("total thread count")
+        }
+        return total
     }
 }
 
@@ -75,6 +79,7 @@ struct KernelDispatchPlan: Equatable {
 enum KernelDispatchPlanError: Error, Equatable {
     case invalidDimension(String)
     case invalidShape(String)
+    case overflow(String)
 }
 
 extension KernelDispatchPlan {
@@ -82,7 +87,14 @@ extension KernelDispatchPlan {
                        hiddenSize: Int,
                        headDimension: Int,
                        threadsPerThreadgroup: Int = 128) throws -> KernelDispatchPlan {
-        let grid = max(1, (sequenceLength + threadsPerThreadgroup - 1) / threadsPerThreadgroup)
+        guard threadsPerThreadgroup > 0 else {
+            throw KernelDispatchPlanError.invalidShape("threadsPerThreadgroup must be positive")
+        }
+        let numerator = sequenceLength.addingReportingOverflow(threadsPerThreadgroup - 1)
+        guard !numerator.overflow else {
+            throw KernelDispatchPlanError.overflow("dispatch grid numerator")
+        }
+        let grid = max(1, numerator.partialValue / threadsPerThreadgroup)
         return try KernelDispatchPlan(
             stage: .attentionDecode,
             sequenceLength: sequenceLength,
