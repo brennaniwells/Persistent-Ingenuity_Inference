@@ -61,6 +61,20 @@ final class KernelCache {
         cacheDir.appendingPathComponent("\(digest).metallib")
     }
 
+    /// Resolves a kernel plan through the cache, using the plan's canonical
+    /// function name and shape signature. The source bytes are hashed inside
+    /// `resolveMetallib(for:)`, so edits invalidate the cached metallib.
+    func resolveMetallib(for plan: KernelDispatchPlan,
+                         modelId: String,
+                         quantType: String = "f16") throws -> URL {
+        let key = KernelCacheKey(
+            modelId: modelId,
+            kernelName: plan.kernelFunctionName,
+            shapeSignature: plan.modelShapeSignature,
+            quantType: quantType)
+        return try resolveMetallib(for: key)
+    }
+
     func resolveMetallib(for key: KernelCacheKey) throws -> URL {
         let sourcePath = sourceURL(for: key)
         guard FileManager.default.fileExists(atPath: sourcePath.path) else {
