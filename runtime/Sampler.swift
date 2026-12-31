@@ -74,8 +74,15 @@ struct LogitsSampler {
                 cumulative += item.probability
                 if cumulative >= configuration.topP { break }
             }
-            let renorm = kept.reduce(0) { $0 + $1.probability }
-            probabilities = kept.map { (index: $0.index, probability: $0.probability / renorm) }
+            let renorm = kept.reduce(Float.zero) { partial, item in
+                partial + item.probability
+            }
+            guard renorm > 0, renorm.isFinite else {
+                throw SamplingError.nonFiniteLogits
+            }
+            probabilities = kept.map {
+                (index: $0.index, probability: $0.probability / renorm)
+            }
         }
 
         var rng = SplitMix64(seed: configuration.seed ?? UInt64.random(in: UInt64.min...UInt64.max))
