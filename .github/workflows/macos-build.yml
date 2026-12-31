@@ -17,6 +17,15 @@ jobs:
       - name: Swift build
         run: swift build -v
 
+      - name: Metal toolchain compile
+        run: bash kernels/compile.sh
+
+      - name: Sampler regression
+        run: |
+          cp scripts/test_sampler.swift /tmp/main.swift
+          swiftc -swift-version 5 runtime/Sampler.swift /tmp/main.swift -o /tmp/lattice-sampler-test
+          /tmp/lattice-sampler-test
+
       - name: Python syntax
         run: python3 -m py_compile models/loader.py scripts/validate_safetensors.py scripts/test_safetensors.py scripts/test_reference_decode.py scripts/validate_metal_contracts.py scripts/benchmark_smoke.py
 
