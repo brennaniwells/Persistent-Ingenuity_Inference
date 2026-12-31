@@ -4,7 +4,7 @@
 
 Ingenuity is Persistent's low-level inference runtime, combining a Swift host runtime, a C++ graph/IR and compiler layer, and Metal Shading Language (MSL) kernels.
 
-> Formerly **NexLM-Lattice**. The repository name remains unchanged for now; the product is branded **Persistent — Ingenuity**.
+> Formerly **NexLM-Lattice**. The repository is now named **Persistent-Ingenuity_Inference**; the product is branded **Persistent — Ingenuity**.
 
 ## Architecture
 
@@ -25,7 +25,7 @@ Ingenuity is Persistent's low-level inference runtime, combining a Swift host ru
 - Hugging Face `tokenizer.json` BPE/WordPiece support
 - deterministic CPU temperature/top-k/top-p sampling
 - unified `LoadedModel` boundary for config + weights + tokenizer
-- macOS CI for Swift/Python validation
+- macOS CI for Swift builds, Apple Metal kernel compilation, sampler regression, and Python validation
 
 ## End-to-end status
 
