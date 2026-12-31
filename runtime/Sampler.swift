@@ -74,8 +74,9 @@ struct LogitsSampler {
                 cumulative += item.probability
                 if cumulative >= configuration.topP { break }
             }
-            let renorm = kept.reduce(Float.zero) { partial, item in
-                partial + item.probability
+            var renorm: Float = 0
+            for item in kept {
+                renorm += item.probability
             }
             guard renorm > 0, renorm.isFinite else {
                 throw SamplingError.nonFiniteLogits
