@@ -63,19 +63,19 @@ struct LogitsSampler {
         guard denominator > 0, denominator.isFinite else {
             throw SamplingError.nonFiniteLogits
         }
-        probabilities = probabilities.map { ($0.index, $0.probability / denominator) }
+        probabilities = probabilities.map { (index: $0.index, probability: $0.probability / denominator) }
         probabilities.sort { $0.probability > $1.probability }
 
         if configuration.topP < 1 {
             var cumulative: Float = 0
-            var kept: [(Int, Float)] = []
+            var kept: [(index: Int, probability: Float)] = []
             for item in probabilities {
                 kept.append(item)
                 cumulative += item.probability
                 if cumulative >= configuration.topP { break }
             }
             let renorm = kept.reduce(0) { $0 + $1.probability }
-            probabilities = kept.map { ($0.0, $0.1 / renorm) }
+            probabilities = kept.map { (index: $0.index, probability: $0.probability / renorm) }
         }
 
         var rng = SplitMix64(seed: configuration.seed ?? UInt64.random(in: UInt64.min...UInt64.max))

@@ -3,7 +3,7 @@ import Metal
 
 /// Parameters mirrored by `kernels/attention_decode_f16.metal`.
 /// Keep the field order and scalar widths identical to the MSL struct.
-private struct AttentionDecodeParams {
+private struct AttentionDecodeKernelParams {
     var headDim: UInt32
     var headCount: UInt32
     var kvHeadCount: UInt32
@@ -93,7 +93,7 @@ final class AttentionDecodeDispatcher {
             throw AttentionDecodeDispatchError.encoderUnavailable
         }
 
-        var params = AttentionDecodeParams(
+        var params = AttentionDecodeKernelParams(
             headDim: UInt32(headDimension),
             headCount: UInt32(headCount),
             kvHeadCount: UInt32(kvHeadCount),
@@ -101,7 +101,7 @@ final class AttentionDecodeDispatcher {
             scale: scale ?? (1.0 / sqrt(Float(headDimension))))
         guard let paramsBuffer = device.makeBuffer(
             bytes: &params,
-            length: MemoryLayout<AttentionDecodeParams>.stride,
+            length: MemoryLayout<AttentionDecodeKernelParams>.stride,
             options: .storageModeShared) else {
             encoder.endEncoding()
             throw AttentionDecodeDispatchError.bufferAllocationFailed

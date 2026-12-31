@@ -9,7 +9,7 @@ import Foundation
 import Metal
 
 struct RMSNormQKVParams { var hidden: UInt32; var qkvDim: UInt32; var eps: Float }
-struct AttentionDecodeParams { var headDim: UInt32; var nHeads: UInt32; var nKvHeads: UInt32; var kvLen: UInt32; var scale: Float }
+struct AttentionDecodeSmokeParams { var headDim: UInt32; var nHeads: UInt32; var nKvHeads: UInt32; var kvLen: UInt32; var scale: Float }
 struct MLPFusedParams { var hidden: UInt32; var inter: UInt32 }
 
 final class LatticeRuntime {
@@ -64,10 +64,10 @@ final class LatticeRuntime {
         } else { print("rmsnorm_qkv_f16 pipeline not loaded"); return false }
 
         if let pipeline = pipelines["attention_decode_f16"], let encoder = commandBuffer.makeComputeCommandEncoder() {
-            var params = AttentionDecodeParams(headDim: UInt32(headDim), nHeads: UInt32(nHeads), nKvHeads: UInt32(nKvHeads), kvLen: UInt32(kvLen), scale: 1.0 / Float(headDim).squareRoot())
+            var params = AttentionDecodeSmokeParams(headDim: UInt32(headDim), nHeads: UInt32(nHeads), nKvHeads: UInt32(nKvHeads), kvLen: UInt32(kvLen), scale: 1.0 / Float(headDim).squareRoot())
             encoder.setComputePipelineState(pipeline); encoder.setBuffer(qkvOut, offset: 0, index: 0); encoder.setBuffer(kCache, offset: 0, index: 1)
             encoder.setBuffer(vCache, offset: 0, index: 2); encoder.setBuffer(attnOut, offset: 0, index: 3)
-            encoder.setBytes(&params, length: MemoryLayout<AttentionDecodeParams>.size, index: 4)
+            encoder.setBytes(&params, length: MemoryLayout<AttentionDecodeSmokeParams>.size, index: 4)
             encoder.setThreadgroupMemoryLength(headDim * MemoryLayout<Float32>.size, index: 0); encoder.setThreadgroupMemoryLength(headDim * MemoryLayout<Float32>.size, index: 1)
             encoder.setThreadgroupMemoryLength(MemoryLayout<Float32>.size, index: 2)
             encoder.dispatchThreadgroups(MTLSize(width: nHeads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: headDim, height: 1, depth: 1)); encoder.endEncoding()
